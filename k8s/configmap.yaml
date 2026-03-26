@@ -1,0 +1,104 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rag-app-code
+data:
+  requirements.txt: |
+    fastapi==0.111.0
+    uvicorn==0.29.0
+    groq==0.9.0
+    httpx==0.27.0
+    pydantic==2.7.1
+    chromadb>=1.0.0
+    numpy==1.26.4
+  main.py: |
+    import os, time
+    from typing import List, Dict
+    from fastapi import FastAPI
+    from fastapi.responses import HTMLResponse
+    from pydantic import BaseModel, Field
+    from groq import Groq
+    import chromadb
+
+    app = FastAPI(title="Agentic RAG Pipeline", version="3.0.0")
+    GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
+    CHROMA_HOST = os.getenv("CHROMA_HOST", "chromadb-service")
+    CHROMA_PORT = int(os.getenv("CHROMA_PORT", "8000"))
+    MODEL = os.getenv("LLM_MODEL", "llama-3.1-8b-instant")
+    groq_client = Groq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
+
+    def get_collection():
+        client = chromadb.HttpClient(host=CHROMA_HOST, port=CHROMA_PORT)
+        return client.get_or_create_collection("documents", metadata={"hnsw:space": "cosine"})
+
+    class QueryRequest(BaseModel):
+        query: str = Field(..., min_length=1, max_length=2000)
+        top_k: int = Field(default=3, ge=1, le=10)
+
+    class AgenticResponse(BaseModel):
+        answer: str
+        sources: List[str]
+        pipeline_trace: Dict
+        confidence: float
+        model: str
+
+    def retrieve_chunks(query, top_k=3):
+        try:
+            col = get_collection()
+            results = col.query(query_texts=[query], n_results=top_k)
+            docs = results["documents"][0] if results["documents"] else []
+            metas = results["metadatas"][0] if results["metadatas"] else []
+            return [{"id": m.get("source", "doc"), "content": d} for d, m in zip(docs, metas)]
+        except Exception as e:
+            print("ChromaDB error: " + str(e))
+            return [{"id": "fallback", "content": "Context unavailable."}]
+
+    def generate_answer(query, chunks):
+        if not groq_client:
+            return "Demo: Agentic RAG on Kubernetes!"
+        context = "\n\n".join(["[" + c["id"] + "] " + c["content"] for c in chunks])
+        prompt = "Pergunta: " + query + "\n\nDocumentos:\n" + context + "\n\nResponda em portugues:"
+        try:
+            r = groq_client.chat.completions.create(
+                model=MODEL,
+                messages=[{"role": "user", "content": prompt}],
+                max_tokens=500,
+                temperature=0.3,
+            )
+            return r.choices[0].message.content.strip()
+        except Exception as e:
+            return "Error: " + str(e)
+
+    @app.get("/", response_class=HTMLResponse)
+    async def ui():
+        html = open("/ui/index.html").read() if os.path.exists("/ui/index.html") else "<h2>Agentic RAG — <a href='/docs'>Swagger UI</a></h2>"
+        return HTMLResponse(content=html)
+
+    @app.post("/api/query", response_model=AgenticResponse)
+    async def agentic_query(request: QueryRequest):
+        start = time.time()
+        chunks = retrieve_chunks(request.query, request.top_k)
+        answer = generate_answer(request.query, chunks)
+        elapsed = round((time.time() - start) * 1000)
+        return AgenticResponse(
+            answer=answer,
+            sources=[c["id"] for c in chunks],
+            pipeline_trace={"steps": [{"step": "retrieval", "chunks_found": len(chunks), "source": "chromadb"}, {"step": "generation", "model": MODEL}], "total_time_ms": elapsed},
+            confidence=0.92 if chunks and chunks[0]["id"] != "fallback" else 0.3,
+            model=MODEL,
+        )
+
+    @app.get("/health")
+    async def health():
+        chroma_ok, doc_count = False, 0
+        try:
+            col = get_collection()
+            doc_count = col.count()
+            chroma_ok = True
+        except Exception:
+            pass
+        return {"status": "healthy", "kubernetes": True, "groq_connected": bool(groq_client), "chromadb_connected": chroma_ok, "documents_indexed": doc_count, "model": MODEL, "version": "3.0.0"}
+
+    if __name__ == "__main__":
+        import uvicorn
+        uvicorn.run(app, host="0.0.0.0", port=8000)
